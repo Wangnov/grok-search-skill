@@ -30,11 +30,26 @@ function runCliWithMock(args, mockSource, options = {}) {
   }
 }
 
-test("grok-search script exists and exits with usage on empty input", () => {
+test("grok-search returns a machine-readable error on empty input by default", () => {
   const result = runCli([]);
 
-  assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /Usage|query/i);
+  assert.equal(result.status, 1);
+  assert.deepEqual(JSON.parse(result.stdout), {
+    ok: false,
+    schema_version: "1",
+    error: {
+      code: "missing_query",
+      message: "query is required",
+    },
+  });
+});
+
+test("grok-search returns a plain-text error on empty input in text mode", () => {
+  const result = runCli(["--format", "text"]);
+
+  assert.equal(result.status, 1);
+  assert.match(result.stdout, /query is required/i);
+  assert.doesNotMatch(result.stdout, /^\s*\{/);
 });
 
 test("json mode returns a missing_api_key error when no key is configured", () => {
@@ -86,6 +101,24 @@ test("explicit empty env var does not fall back to .env files", () => {
     const result = runCli(["query"], {
       cwd: tempDir,
       env: { ...process.env, XAI_API_KEY: "" },
+    });
+
+    assert.equal(result.status, 1);
+    assert.equal(JSON.parse(result.stdout).error.code, "missing_api_key");
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("blank .env.local does not fall back to .env", () => {
+  const tempDir = mkdtempSync(path.join(tmpdir(), "grok-search-empty-local-"));
+  try {
+    writeFileSync(path.join(tempDir, ".env"), "XAI_API_KEY=env-file-key\n");
+    writeFileSync(path.join(tempDir, ".env.local"), "XAI_API_KEY=\n");
+
+    const result = runCli(["query"], {
+      cwd: tempDir,
+      env: { ...process.env },
     });
 
     assert.equal(result.status, 1);

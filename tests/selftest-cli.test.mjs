@@ -111,6 +111,7 @@ test("selftest local mode validates config discovery and output shape", () => {
     assert.equal(result.status, 0);
     assert.match(result.stdout, /local checks passed/i);
     assert.match(result.stdout, /output shape/i);
+    assert.match(result.stdout, /flag validation ok/i);
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
   }

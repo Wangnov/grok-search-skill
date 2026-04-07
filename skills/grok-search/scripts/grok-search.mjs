@@ -53,10 +53,13 @@ function readEnvFile(filePath) {
 export function loadApiKey({ cwd = process.cwd(), env = process.env } = {}) {
   if (hasOwn(env, "XAI_API_KEY")) return env.XAI_API_KEY;
 
-  const localEnvKey = readEnvFile(path.join(cwd, ".env.local")).XAI_API_KEY;
-  if (localEnvKey) return localEnvKey;
+  const localEnv = readEnvFile(path.join(cwd, ".env.local"));
+  if (hasOwn(localEnv, "XAI_API_KEY")) return localEnv.XAI_API_KEY;
 
-  return readEnvFile(path.join(cwd, ".env")).XAI_API_KEY || "";
+  const envFile = readEnvFile(path.join(cwd, ".env"));
+  if (hasOwn(envFile, "XAI_API_KEY")) return envFile.XAI_API_KEY;
+
+  return "";
 }
 
 function parseMode(value) {
@@ -516,8 +519,7 @@ export async function main(argv = process.argv.slice(2), context = {}) {
   const debugLog = createDebugLogger(parsed.debug, context.stderr ?? process.stderr);
 
   if (!parsed.query) {
-    process.stderr.write(`${usage()}\n`);
-    return 2;
+    throw new CliError("missing_query", "query is required");
   }
 
   const apiKey = loadApiKey({
