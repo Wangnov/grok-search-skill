@@ -260,6 +260,34 @@ function writeJson(payload) {
   process.stdout.write(`${JSON.stringify(payload)}\n`);
 }
 
+function safeJsonParse(value) {
+  try {
+    return JSON.parse(value);
+  } catch {
+    return null;
+  }
+}
+
+function createDebugLogger(enabled, output = process.stderr) {
+  if (!enabled) {
+    return () => {};
+  }
+
+  return (...parts) => {
+    output.write(`DEBUG ${parts.join(" ")}\n`);
+  };
+}
+
+function detectRequestedFormat(argv) {
+  for (let index = 0; index < argv.length; index += 1) {
+    if (argv[index] === "--format" && argv[index + 1] === "text") {
+      return "text";
+    }
+  }
+
+  return DEFAULT_FORMAT;
+}
+
 function normalizeCitations(value) {
   if (!Array.isArray(value)) return [];
 
@@ -290,6 +318,32 @@ function extractAnswer(providerJson) {
   }
 
   return "";
+}
+
+function validateProviderJson(providerJson) {
+  if (!providerJson || typeof providerJson !== "object" || Array.isArray(providerJson)) {
+    throw new CliError(
+      "provider_output_unparseable",
+      "provider response could not be parsed into the expected object shape",
+    );
+  }
+
+  return providerJson;
+}
+
+function createProviderError(response, rawText) {
+  const parsed = safeJsonParse(rawText);
+  const providerCode = parsed?.error?.code;
+  const providerMessage = parsed?.error?.message;
+
+  if (providerCode === "unsupported_media_capability") {
+    return new CliError(
+      "unsupported_media_capability",
+      providerMessage || "selected model does not support required media understanding",
+    );
+  }
+
+  return new CliError("provider_http_error", `xAI request failed with status ${response.status}`);
 }
 
 export function buildTools(options) {
@@ -343,14 +397,16 @@ function buildRequestBody(options) {
 }
 
 export function normalizeSuccess({ query, options, providerJson }) {
+  const validatedProviderJson = validateProviderJson(providerJson);
+
   return {
     ok: true,
     schema_version: "1",
     query,
     mode: options.mode,
     model: options.model,
-    answer: options.linksOnly ? "" : extractAnswer(providerJson),
-    citations: normalizeCitations(providerJson?.citations),
+    answer: options.linksOnly ? "" : extractAnswer(validatedProviderJson),
+    citations: normalizeCitations(validatedProviderJson?.citations),
     filters: {
       allow_domains: options.allowDomains,
       exclude_domains: options.excludeDomains,
@@ -363,9 +419,11 @@ export function normalizeSuccess({ query, options, providerJson }) {
       max_turns: options.maxTurns,
     },
     tool_usage: {
-      tool_calls: Array.isArray(providerJson?.tool_calls) ? providerJson.tool_calls : [],
-      server_side_tool_usage: Array.isArray(providerJson?.server_side_tool_usage)
-        ? providerJson.server_side_tool_usage
+      tool_calls: Array.isArray(validatedProviderJson?.tool_calls)
+        ? validatedProviderJson.tool_calls
+        : [],
+      server_side_tool_usage: Array.isArray(validatedProviderJson?.server_side_tool_usage)
+        ? validatedProviderJson.server_side_tool_usage
         : [],
     },
     links_only: options.linksOnly,
@@ -386,22 +444,40 @@ export function renderText(result) {
 
 export async function runSearch(
   options,
-  { apiKey, fetchImpl = globalThis.fetch } = {},
+  { apiKey, fetchImpl = globalThis.fetch, debugLog = () => {} } = {},
 ) {
+  const requestBody = buildRequestBody(options);
+  debugLog("request", JSON.stringify(requestBody));
+
   const response = await fetchImpl("https://api.x.ai/v1/responses", {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       Authorization: `Bearer ${apiKey}`,
     },
-    body: JSON.stringify(buildRequestBody(options)),
+    body: JSON.stringify(requestBody),
   });
 
   if (!response.ok) {
-    throw new CliError("provider_http_error", `xAI request failed with status ${response.status}`);
+    const rawText = typeof response.text === "function" ? await response.text() : "";
+    debugLog("provider-error", rawText);
+    throw createProviderError(response, rawText);
   }
 
-  const providerJson = await response.json();
+  let providerJson;
+  try {
+    providerJson = validateProviderJson(await response.json());
+  } catch (error) {
+    if (error instanceof CliError) {
+      throw error;
+    }
+    throw new CliError(
+      "provider_output_unparseable",
+      "provider response could not be parsed into the expected object shape",
+    );
+  }
+
+  debugLog("provider-json", JSON.stringify(providerJson));
   const answer = extractAnswer(providerJson);
 
   if (!options.linksOnly && !answer) {
@@ -415,16 +491,20 @@ export async function runSearch(
   });
 }
 
-function handleError(error) {
+function handleError(error, { format = DEFAULT_FORMAT } = {}) {
   if (error instanceof CliError) {
-    writeJson({
-      ok: false,
-      schema_version: "1",
-      error: {
-        code: error.code,
-        message: error.message,
-      },
-    });
+    if (format === "text") {
+      process.stdout.write(`${error.message}\n`);
+    } else {
+      writeJson({
+        ok: false,
+        schema_version: "1",
+        error: {
+          code: error.code,
+          message: error.message,
+        },
+      });
+    }
     process.exit(error.exitCode);
   }
 
@@ -433,6 +513,7 @@ function handleError(error) {
 
 export async function main(argv = process.argv.slice(2), context = {}) {
   const parsed = parseArgs(argv);
+  const debugLog = createDebugLogger(parsed.debug, context.stderr ?? process.stderr);
 
   if (!parsed.query) {
     process.stderr.write(`${usage()}\n`);
@@ -453,6 +534,7 @@ export async function main(argv = process.argv.slice(2), context = {}) {
     {
       apiKey,
       fetchImpl: context.fetchImpl ?? globalThis.fetch,
+      debugLog,
     },
   );
 
@@ -466,11 +548,13 @@ export async function main(argv = process.argv.slice(2), context = {}) {
 }
 
 async function runFromCommandLine() {
+  const argv = process.argv.slice(2);
+  const format = detectRequestedFormat(argv);
   try {
-    const exitCode = await main();
+    const exitCode = await main(argv);
     process.exit(exitCode);
   } catch (error) {
-    handleError(error);
+    handleError(error, { format });
   }
 }
 

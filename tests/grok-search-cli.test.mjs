@@ -15,6 +15,21 @@ function runCli(args, options = {}) {
   });
 }
 
+function runCliWithMock(args, mockSource, options = {}) {
+  const tempDir = mkdtempSync(path.join(tmpdir(), "grok-search-mock-"));
+  const mockPath = path.join(tempDir, "fetch-mock.mjs");
+
+  try {
+    writeFileSync(mockPath, mockSource);
+    return spawnSync("node", ["--import", mockPath, scriptPath, ...args], {
+      encoding: "utf8",
+      ...options,
+    });
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+}
+
 test("grok-search script exists and exits with usage on empty input", () => {
   const result = runCli([]);
 
@@ -378,5 +393,120 @@ test("missing provider answer returns no_useful_answer", async () => {
       },
     ),
     (error) => error?.code === "no_useful_answer",
+  );
+});
+
+test("provider http errors return machine-readable JSON on stdout", () => {
+  const result = runCliWithMock(
+    ["query"],
+    `
+globalThis.fetch = async () => ({
+  ok: false,
+  status: 500,
+  text: async () => "internal failure",
+  json: async () => ({ error: { code: "provider_http_error", message: "internal failure" } }),
+});
+`,
+    { env: { ...process.env, XAI_API_KEY: "test-key" } },
+  );
+
+  assert.equal(result.status, 1);
+  assert.equal(JSON.parse(result.stdout).error.code, "provider_http_error");
+});
+
+test("--debug writes raw provider diagnostics to stderr only", () => {
+  const result = runCliWithMock(
+    ["query", "--debug"],
+    `
+globalThis.fetch = async () => ({
+  ok: true,
+  json: async () => ({
+    output_text: "debug ready",
+    citations: [{ url: "https://example.com/debug" }],
+    tool_calls: [{ type: "web_search" }],
+    server_side_tool_usage: [{ type: "web_search" }],
+  }),
+});
+`,
+    { env: { ...process.env, XAI_API_KEY: "test-key" } },
+  );
+
+  assert.equal(result.status, 0);
+  assert.equal(JSON.parse(result.stdout).ok, true);
+  assert.match(result.stderr, /DEBUG/i);
+});
+
+test("unsupported media capability fails fast", () => {
+  const result = runCliWithMock(
+    ["query"],
+    `
+globalThis.fetch = async () => ({
+  ok: false,
+  status: 400,
+  text: async () => JSON.stringify({
+    error: {
+      code: "unsupported_media_capability",
+      message: "model does not support image or video understanding"
+    }
+  }),
+  json: async () => ({
+    error: {
+      code: "unsupported_media_capability",
+      message: "model does not support image or video understanding"
+    }
+  }),
+});
+`,
+    { env: { ...process.env, XAI_API_KEY: "test-key" } },
+  );
+
+  assert.equal(result.status, 1);
+  assert.equal(JSON.parse(result.stdout).error.code, "unsupported_media_capability");
+});
+
+test("text mode errors stay human-readable", () => {
+  const result = runCliWithMock(
+    ["query", "--format", "text"],
+    `
+globalThis.fetch = async () => ({
+  ok: false,
+  status: 500,
+  text: async () => "internal failure",
+  json: async () => ({ error: { code: "provider_http_error", message: "internal failure" } }),
+});
+`,
+    { env: { ...process.env, XAI_API_KEY: "test-key" } },
+  );
+
+  assert.equal(result.status, 1);
+  assert.match(result.stdout, /xAI request failed/i);
+  assert.doesNotMatch(result.stdout, /^\s*\{/);
+});
+
+test("malformed provider output returns provider_output_unparseable", async () => {
+  await assert.rejects(
+    grokSearch.runSearch(
+      {
+        query: "query",
+        mode: "auto",
+        maxTurns: 3,
+        model: "grok-4-1-fast",
+        from: null,
+        to: null,
+        allowDomains: [],
+        excludeDomains: [],
+        allowHandles: [],
+        excludeHandles: [],
+        linksOnly: false,
+      },
+      {
+        apiKey: "test-key",
+        fetchImpl: async () => ({
+          ok: true,
+          json: async () => "not-an-object",
+        }),
+      },
+    ),
+    (error) => error?.code === "provider_output_unparseable",
   );
 });
