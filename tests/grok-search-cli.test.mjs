@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import * as grokSearch from "../skills/grok-search/scripts/grok-search.mjs";
@@ -509,4 +509,21 @@ test("malformed provider output returns provider_output_unparseable", async () =
     ),
     (error) => error?.code === "provider_output_unparseable",
   );
+});
+
+test("skill metadata files exist with required discovery fields", () => {
+  const skillMd = readFileSync(path.resolve("skills/grok-search/SKILL.md"), "utf8");
+  assert.match(skillMd, /^---[\s\S]*name:\s*grok-search/m);
+  assert.match(skillMd, /^---[\s\S]*description:/m);
+  assert.match(skillMd, /JSON-first/i);
+  assert.match(skillMd, /citations/i);
+  assert.match(skillMd, /XAI_API_KEY/);
+
+  const openaiYaml = readFileSync(path.resolve("skills/grok-search/agents/openai.yaml"), "utf8");
+  assert.match(openaiYaml, /display_name:/);
+  assert.match(openaiYaml, /short_description:/);
+  assert.match(openaiYaml, /default_prompt:/);
+
+  const readme = readFileSync(path.resolve("README.md"), "utf8");
+  assert.match(readme, /npx skills add https:\/\/github\.com\/wangnov\/grok-search-skill --skill grok-search/);
 });
