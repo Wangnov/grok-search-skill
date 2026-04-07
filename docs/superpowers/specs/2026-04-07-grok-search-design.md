@@ -85,6 +85,10 @@ The skill will directly support what xAI search tools clearly expose:
 - observability
   - preserve tool call and server-side tool usage metadata when available
 
+Fallback policy:
+
+- if the selected model or request path does not support required image or video understanding settings, the CLI fails fast with a machine-readable error instead of silently degrading
+
 The skill will not claim to provide raw SERP APIs or direct raw search result dumps. If the CLI emits structured result objects, they are model-normalized outputs derived from the final response plus metadata and citations.
 
 ## 7. Repository Structure
@@ -125,6 +129,10 @@ Notes:
 
 `SKILL.md` should:
 
+- start with YAML frontmatter
+- require `name` and `description`
+- use `name: grok-search`
+- keep `description` keyword-rich enough for discovery and explicit about when to use the skill
 - clearly describe the skill as a Grok-powered research/search skill
 - say when to use it
 - show the minimal commands an agent should run
@@ -135,6 +143,13 @@ Notes:
 ### 8.2 `agents/openai.yaml`
 
 Include UI/discovery metadata so the skill is easier to understand in environments that read this file.
+
+Minimum v1 fields:
+
+- `interface.display_name`
+- `interface.short_description`
+- `interface.default_prompt`
+- optional `policy.allow_implicit_invocation`
 
 ### 8.3 `references/xai-search-capabilities.md`
 
@@ -207,7 +222,6 @@ Optional:
 - Search depth:
   - `--max-turns <n>`
 - Result shaping:
-  - `--max-results <n>`
   - `--format json|text`
   - `--links-only`
   - `--debug`
@@ -225,17 +239,25 @@ Optional:
 Defaults:
 
 - `--mode auto`
+- `--max-turns 3`
 - image understanding on
 - X video understanding on
 - JSON output on
 
+`--max-turns` contract:
+
+- valid range is `1` through `10`
+- the value is passed through to xAI unchanged
+- the CLI does not reinterpret it as a local retry loop or internal planner depth
+
 ### 9.6 JSON Contract
 
-The exact field list may be refined during implementation, but v1 should target a stable top-level shape like:
+v1 freezes the top-level JSON contract. Successful output must use this shape:
 
 ```json
 {
   "ok": true,
+  "schema_version": "1",
   "query": "latest SpaceX launch details",
   "mode": "auto",
   "model": "grok-4-1-fast",
@@ -258,7 +280,8 @@ The exact field list may be refined during implementation, but v1 should target 
   "tool_usage": {
     "tool_calls": [],
     "server_side_tool_usage": []
-  }
+  },
+  "links_only": false
 }
 ```
 
@@ -267,6 +290,7 @@ Error output should also be JSON when `--format json` is active:
 ```json
 {
   "ok": false,
+  "schema_version": "1",
   "error": {
     "code": "missing_api_key",
     "message": "XAI_API_KEY is required"
@@ -280,16 +304,43 @@ Contract expectations:
 - JSON output is the default and strongest contract
 - text output is convenience-only
 - exit code is meaningful
+- `usage.max_turns` reports the exact value sent to xAI
+- `links_only=true` means:
+  - `citations` is still present
+  - `answer` is an empty string
+  - no extra result arrays are introduced in v1
+- required success fields:
+  - `ok`
+  - `schema_version`
+  - `query`
+  - `mode`
+  - `model`
+  - `answer`
+  - `citations`
+  - `filters`
+  - `usage`
+  - `tool_usage`
+  - `links_only`
+- required error fields:
+  - `ok`
+  - `schema_version`
+  - `error.code`
+  - `error.message`
 
 ## 10. Configuration Model
 
 v1 configuration sources, in priority order:
 
 1. environment variable `XAI_API_KEY`
-2. local `.env`
-3. local `.env.local`
+2. `.env.local` in the current working directory
+3. `.env` in the current working directory
 
-No host-specific config file compatibility should be added in v1.
+Rules:
+
+- both local files are read from the caller's current working directory, not from the installed skill directory
+- `.env.local` overrides `.env`
+- an already-set `XAI_API_KEY` environment variable overrides both files
+- no host-specific config file compatibility should be added in v1
 
 ## 11. Execution Flow
 
@@ -332,8 +383,9 @@ Guidelines:
 
 - JSON mode returns machine-readable errors
 - text mode returns concise human-readable errors
-- stderr is used only for non-contract diagnostics when appropriate
-- `--debug` may expose raw response fragments, but never by default
+- stderr is used only for non-contract diagnostics
+- `--debug` writes provider metadata and raw response fragments to stderr only
+- `--debug` does not change the stable stdout JSON contract
 
 ## 13. Safety and Risk Model
 
@@ -370,7 +422,14 @@ Guardrails:
 
 ### 14.2 Live smoke test
 
-Optional live mode should run only when an API key is present and explicitly requested.
+Optional live mode is triggered only by `node {baseDir}/scripts/selftest.mjs --live`.
+
+Expected behavior:
+
+- without `--live`, `selftest.mjs` performs local checks only and never calls xAI
+- with `--live`, `selftest.mjs` requires `XAI_API_KEY` and performs one minimal live request
+- local validation failure exits non-zero before any live request is attempted
+- live request failure exits non-zero with a machine-readable error in JSON mode
 
 ### 14.3 Manual verification
 
