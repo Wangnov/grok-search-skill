@@ -1,0 +1,13 @@
+{
+  "name": "grok-search-skill",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test",
+    "test:cli": "node --test tests/grok-search-cli.test.mjs",
+    "test:selftest": "node --test tests/selftest-cli.test.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
