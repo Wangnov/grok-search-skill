@@ -4,6 +4,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import * as grokSearch from "../skills/grok-search/scripts/grok-search.mjs";
 
 const scriptPath = path.resolve("skills/grok-search/scripts/grok-search.mjs");
 
@@ -142,4 +143,240 @@ test("malformed handles are rejected", () => {
 
   assert.equal(result.status, 1);
   assert.equal(JSON.parse(result.stdout).error.code, "invalid_handle_list");
+});
+
+test("parseArgs keeps an explicit model override", () => {
+  const parsed = grokSearch.parseArgs(["query", "--model", "grok-4"]);
+  assert.equal(parsed.model, "grok-4");
+});
+
+test("auto mode sends web_search and x_search with default media understanding", async () => {
+  const requests = [];
+  const providerJson = {
+    output_text: "Latest launch is scheduled for Friday.",
+    citations: [{ url: "https://example.com/launch" }],
+    tool_calls: [{ id: "call_1", type: "web_search" }],
+    server_side_tool_usage: [{ type: "web_search" }],
+  };
+
+  const result = await grokSearch.runSearch(
+    {
+      query: "latest SpaceX launch details",
+      mode: "auto",
+      maxTurns: 3,
+      model: "grok-4-1-fast",
+      from: null,
+      to: null,
+      allowDomains: [],
+      excludeDomains: [],
+      allowHandles: [],
+      excludeHandles: [],
+      linksOnly: false,
+    },
+    {
+      apiKey: "test-key",
+      fetchImpl: async (url, init) => {
+        requests.push({ url, init });
+        return {
+          ok: true,
+          json: async () => providerJson,
+        };
+      },
+    },
+  );
+
+  const body = JSON.parse(requests[0].init.body);
+  assert.equal(requests[0].url, "https://api.x.ai/v1/responses");
+  assert.equal(body.model, "grok-4-1-fast");
+  assert.equal(body.max_turns, 3);
+  assert.deepEqual(
+    body.tools.map((tool) => tool.type),
+    ["web_search", "x_search"],
+  );
+  assert.equal(body.tools[0].web_search.enable_image_understanding, true);
+  assert.equal(body.tools[1].x_search.enable_image_understanding, true);
+  assert.equal(body.tools[1].x_search.enable_video_understanding, true);
+  assert.equal(result.ok, true);
+});
+
+test("web mode sends only web_search", async () => {
+  const requests = [];
+  await grokSearch.runSearch(
+    {
+      query: "recent docs",
+      mode: "web",
+      maxTurns: 2,
+      model: "grok-4-1-fast",
+      from: null,
+      to: null,
+      allowDomains: ["example.com"],
+      excludeDomains: [],
+      allowHandles: [],
+      excludeHandles: [],
+      linksOnly: false,
+    },
+    {
+      apiKey: "test-key",
+      fetchImpl: async (url, init) => {
+        requests.push({ url, init });
+        return {
+          ok: true,
+          json: async () => ({ output_text: "ok", citations: [] }),
+        };
+      },
+    },
+  );
+
+  const body = JSON.parse(requests[0].init.body);
+  assert.deepEqual(body.tools.map((tool) => tool.type), ["web_search"]);
+});
+
+test("x mode sends only x_search", async () => {
+  const requests = [];
+  await grokSearch.runSearch(
+    {
+      query: "recent x posts",
+      mode: "x",
+      maxTurns: 2,
+      model: "grok-4-1-fast",
+      from: "2026-04-01",
+      to: "2026-04-07",
+      allowDomains: [],
+      excludeDomains: [],
+      allowHandles: ["@xai"],
+      excludeHandles: [],
+      linksOnly: false,
+    },
+    {
+      apiKey: "test-key",
+      fetchImpl: async (url, init) => {
+        requests.push({ url, init });
+        return {
+          ok: true,
+          json: async () => ({ output_text: "ok", citations: [] }),
+        };
+      },
+    },
+  );
+
+  const body = JSON.parse(requests[0].init.body);
+  assert.deepEqual(body.tools.map((tool) => tool.type), ["x_search"]);
+});
+
+test("successful provider response normalizes to the v1 JSON contract", () => {
+  const result = grokSearch.normalizeSuccess({
+    query: "latest SpaceX launch details",
+    options: {
+      mode: "auto",
+      maxTurns: 3,
+      model: "grok-4-1-fast",
+      from: null,
+      to: null,
+      allowDomains: [],
+      excludeDomains: [],
+      allowHandles: [],
+      excludeHandles: [],
+      linksOnly: false,
+    },
+    providerJson: {
+      output_text: "Latest launch is scheduled for Friday.",
+      citations: [{ url: "https://example.com/launch" }],
+      tool_calls: [{ id: "call_1", type: "web_search" }],
+      server_side_tool_usage: [{ type: "web_search" }],
+    },
+  });
+
+  assert.deepEqual(result, {
+    ok: true,
+    schema_version: "1",
+    query: "latest SpaceX launch details",
+    mode: "auto",
+    model: "grok-4-1-fast",
+    answer: "Latest launch is scheduled for Friday.",
+    citations: ["https://example.com/launch"],
+    filters: {
+      allow_domains: [],
+      exclude_domains: [],
+      from: null,
+      to: null,
+      allow_handles: [],
+      exclude_handles: [],
+    },
+    usage: {
+      max_turns: 3,
+    },
+    tool_usage: {
+      tool_calls: [{ id: "call_1", type: "web_search" }],
+      server_side_tool_usage: [{ type: "web_search" }],
+    },
+    links_only: false,
+  });
+});
+
+test("links-only keeps citations and empties answer", () => {
+  const result = grokSearch.normalizeSuccess({
+    query: "query",
+    options: {
+      mode: "auto",
+      maxTurns: 3,
+      model: "grok-4-1-fast",
+      from: null,
+      to: null,
+      allowDomains: [],
+      excludeDomains: [],
+      allowHandles: [],
+      excludeHandles: [],
+      linksOnly: true,
+    },
+    providerJson: {
+      output_text: "This should be removed.",
+      citations: [{ url: "https://example.com/launch" }],
+      tool_calls: [],
+      server_side_tool_usage: [],
+    },
+  });
+
+  assert.equal(result.answer, "");
+  assert.equal(result.links_only, true);
+  assert.deepEqual(result.citations, ["https://example.com/launch"]);
+});
+
+test("--format text renders a concise answer plus citations", () => {
+  const text = grokSearch.renderText({
+    answer: "Latest launch is scheduled for Friday.",
+    citations: ["https://example.com/launch", "https://x.com/xai/status/123"],
+  });
+
+  assert.match(text, /Latest launch is scheduled for Friday\./);
+  assert.match(text, /Citations:/);
+  assert.match(text, /https:\/\/example\.com\/launch/);
+  assert.doesNotMatch(text, /^\s*\{/);
+});
+
+test("missing provider answer returns no_useful_answer", async () => {
+  await assert.rejects(
+    grokSearch.runSearch(
+      {
+        query: "query",
+        mode: "auto",
+        maxTurns: 3,
+        model: "grok-4-1-fast",
+        from: null,
+        to: null,
+        allowDomains: [],
+        excludeDomains: [],
+        allowHandles: [],
+        excludeHandles: [],
+        linksOnly: false,
+      },
+      {
+        apiKey: "test-key",
+        fetchImpl: async () => ({
+          ok: true,
+          json: async () => ({ citations: [] }),
+        }),
+      },
+    ),
+    (error) => error?.code === "no_useful_answer",
+  );
 });

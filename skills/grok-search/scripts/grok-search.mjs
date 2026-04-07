@@ -7,6 +7,7 @@ import { pathToFileURL } from "node:url";
 const DEFAULT_MODE = "auto";
 const DEFAULT_MAX_TURNS = 3;
 const DEFAULT_MODEL = "grok-4-1-fast";
+const DEFAULT_FORMAT = "json";
 const MIN_MAX_TURNS = 1;
 const MAX_MAX_TURNS = 10;
 
@@ -132,6 +133,9 @@ export function parseArgs(argv) {
     mode: DEFAULT_MODE,
     maxTurns: DEFAULT_MAX_TURNS,
     model: DEFAULT_MODEL,
+    format: DEFAULT_FORMAT,
+    debug: false,
+    linksOnly: false,
     from: null,
     to: null,
     allowDomains: [],
@@ -161,6 +165,26 @@ export function parseArgs(argv) {
       if (!value) throw new CliError("invalid_model", "model requires a value");
       options.model = value;
       index += 1;
+      continue;
+    }
+
+    if (argument === "--format") {
+      const value = argv[index + 1];
+      if (!["json", "text"].includes(value)) {
+        throw new CliError("invalid_format", "format must be json or text");
+      }
+      options.format = value;
+      index += 1;
+      continue;
+    }
+
+    if (argument === "--debug") {
+      options.debug = true;
+      continue;
+    }
+
+    if (argument === "--links-only") {
+      options.linksOnly = true;
       continue;
     }
 
@@ -220,6 +244,9 @@ export function parseArgs(argv) {
     mode: options.mode,
     maxTurns: options.maxTurns,
     model: options.model,
+    format: options.format,
+    debug: options.debug,
+    linksOnly: options.linksOnly,
     from: options.from,
     to: options.to,
     allowDomains: options.allowDomains,
@@ -231,6 +258,161 @@ export function parseArgs(argv) {
 
 function writeJson(payload) {
   process.stdout.write(`${JSON.stringify(payload)}\n`);
+}
+
+function normalizeCitations(value) {
+  if (!Array.isArray(value)) return [];
+
+  const urls = value
+    .map((entry) => {
+      if (typeof entry === "string") return entry;
+      if (entry && typeof entry.url === "string") return entry.url;
+      return null;
+    })
+    .filter(Boolean);
+
+  return [...new Set(urls)];
+}
+
+function extractAnswer(providerJson) {
+  if (typeof providerJson?.output_text === "string" && providerJson.output_text.trim()) {
+    return providerJson.output_text.trim();
+  }
+
+  const outputEntries = Array.isArray(providerJson?.output) ? providerJson.output : [];
+  for (const outputEntry of outputEntries) {
+    const contentEntries = Array.isArray(outputEntry?.content) ? outputEntry.content : [];
+    for (const contentEntry of contentEntries) {
+      if (typeof contentEntry?.text === "string" && contentEntry.text.trim()) {
+        return contentEntry.text.trim();
+      }
+    }
+  }
+
+  return "";
+}
+
+export function buildTools(options) {
+  const webTool = {
+    type: "web_search",
+    web_search: {
+      enable_image_understanding: true,
+      ...(options.allowDomains.length ? { allowed_domains: options.allowDomains } : {}),
+      ...(options.excludeDomains.length ? { excluded_domains: options.excludeDomains } : {}),
+    },
+  };
+
+  const xTool = {
+    type: "x_search",
+    x_search: {
+      enable_image_understanding: true,
+      enable_video_understanding: true,
+      ...(options.from ? { from_date: options.from } : {}),
+      ...(options.to ? { to_date: options.to } : {}),
+      ...(options.allowHandles.length
+        ? { allowed_x_handles: options.allowHandles.map((handle) => handle.replace(/^@/, "")) }
+        : {}),
+      ...(options.excludeHandles.length
+        ? { excluded_x_handles: options.excludeHandles.map((handle) => handle.replace(/^@/, "")) }
+        : {}),
+    },
+  };
+
+  if (options.mode === "web") return [webTool];
+  if (options.mode === "x") return [xTool];
+  return [webTool, xTool];
+}
+
+function buildRequestBody(options) {
+  return {
+    model: options.model,
+    max_turns: options.maxTurns,
+    input: [
+      {
+        role: "user",
+        content: [
+          {
+            type: "input_text",
+            text: options.query,
+          },
+        ],
+      },
+    ],
+    tools: buildTools(options),
+  };
+}
+
+export function normalizeSuccess({ query, options, providerJson }) {
+  return {
+    ok: true,
+    schema_version: "1",
+    query,
+    mode: options.mode,
+    model: options.model,
+    answer: options.linksOnly ? "" : extractAnswer(providerJson),
+    citations: normalizeCitations(providerJson?.citations),
+    filters: {
+      allow_domains: options.allowDomains,
+      exclude_domains: options.excludeDomains,
+      from: options.from,
+      to: options.to,
+      allow_handles: options.allowHandles,
+      exclude_handles: options.excludeHandles,
+    },
+    usage: {
+      max_turns: options.maxTurns,
+    },
+    tool_usage: {
+      tool_calls: Array.isArray(providerJson?.tool_calls) ? providerJson.tool_calls : [],
+      server_side_tool_usage: Array.isArray(providerJson?.server_side_tool_usage)
+        ? providerJson.server_side_tool_usage
+        : [],
+    },
+    links_only: options.linksOnly,
+  };
+}
+
+export function renderText(result) {
+  const lines = [];
+
+  if (result.answer) lines.push(result.answer);
+  lines.push("Citations:");
+  for (const citation of result.citations) {
+    lines.push(`- ${citation}`);
+  }
+
+  return `${lines.join("\n")}\n`;
+}
+
+export async function runSearch(
+  options,
+  { apiKey, fetchImpl = globalThis.fetch } = {},
+) {
+  const response = await fetchImpl("https://api.x.ai/v1/responses", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify(buildRequestBody(options)),
+  });
+
+  if (!response.ok) {
+    throw new CliError("provider_http_error", `xAI request failed with status ${response.status}`);
+  }
+
+  const providerJson = await response.json();
+  const answer = extractAnswer(providerJson);
+
+  if (!options.linksOnly && !answer) {
+    throw new CliError("no_useful_answer", "provider response did not include a usable answer");
+  }
+
+  return normalizeSuccess({
+    query: options.query,
+    options,
+    providerJson,
+  });
 }
 
 function handleError(error) {
@@ -266,8 +448,21 @@ export async function main(argv = process.argv.slice(2), context = {}) {
     throw new CliError("missing_api_key", "XAI_API_KEY is required");
   }
 
-  process.stderr.write("Search execution is not implemented yet.\n");
-  return 2;
+  const result = await runSearch(
+    parsed,
+    {
+      apiKey,
+      fetchImpl: context.fetchImpl ?? globalThis.fetch,
+    },
+  );
+
+  if (parsed.format === "text") {
+    process.stdout.write(renderText(result));
+  } else {
+    writeJson(result);
+  }
+
+  return 0;
 }
 
 async function runFromCommandLine() {
