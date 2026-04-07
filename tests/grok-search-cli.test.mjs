@@ -361,6 +361,68 @@ test("successful provider response normalizes to the v1 JSON contract", () => {
   });
 });
 
+test("normalizeSuccess extracts citations and tool usage from live-style output payloads", () => {
+  const result = grokSearch.normalizeSuccess({
+    query: "latest xAI releases",
+    options: {
+      mode: "web",
+      maxTurns: 3,
+      model: "grok-4-1-fast",
+      from: null,
+      to: null,
+      allowDomains: [],
+      excludeDomains: [],
+      allowHandles: [],
+      excludeHandles: [],
+      linksOnly: false,
+    },
+    providerJson: {
+      output: [
+        {
+          type: "web_search_call",
+          status: "completed",
+          action: { type: "search", query: "latest xAI releases", sources: [] },
+        },
+        {
+          type: "message",
+          content: [
+            {
+              type: "output_text",
+              text: "Latest xAI releases summary.",
+              annotations: [
+                { type: "url_citation", url: "https://docs.x.ai/developers/release-notes" },
+                { type: "url_citation", url: "https://x.ai/news" },
+              ],
+            },
+          ],
+        },
+      ],
+      usage: {
+        server_side_tool_usage_details: {
+          web_search_calls: 1,
+          x_search_calls: 0,
+          code_interpreter_calls: 0,
+        },
+      },
+    },
+  });
+
+  assert.deepEqual(result.citations, [
+    "https://docs.x.ai/developers/release-notes",
+    "https://x.ai/news",
+  ]);
+  assert.deepEqual(result.tool_usage.tool_calls, [
+    {
+      type: "web_search_call",
+      status: "completed",
+      action: { type: "search", query: "latest xAI releases", sources: [] },
+    },
+  ]);
+  assert.deepEqual(result.tool_usage.server_side_tool_usage, [
+    { type: "web_search", calls: 1 },
+  ]);
+});
+
 test("links-only keeps citations and empties answer", () => {
   const result = grokSearch.normalizeSuccess({
     query: "query",

@@ -305,6 +305,25 @@ function normalizeCitations(value) {
   return [...new Set(urls)];
 }
 
+function extractAnnotationCitations(providerJson) {
+  const urls = [];
+  const outputEntries = Array.isArray(providerJson?.output) ? providerJson.output : [];
+
+  for (const outputEntry of outputEntries) {
+    const contentEntries = Array.isArray(outputEntry?.content) ? outputEntry.content : [];
+    for (const contentEntry of contentEntries) {
+      const annotations = Array.isArray(contentEntry?.annotations) ? contentEntry.annotations : [];
+      for (const annotation of annotations) {
+        if (annotation?.type === "url_citation" && typeof annotation?.url === "string") {
+          urls.push(annotation.url);
+        }
+      }
+    }
+  }
+
+  return [...new Set(urls)];
+}
+
 function extractAnswer(providerJson) {
   if (typeof providerJson?.output_text === "string" && providerJson.output_text.trim()) {
     return providerJson.output_text.trim();
@@ -347,6 +366,40 @@ function createProviderError(response, rawText) {
   }
 
   return new CliError("provider_http_error", `xAI request failed with status ${response.status}`);
+}
+
+function extractToolCalls(providerJson) {
+  if (Array.isArray(providerJson?.tool_calls) && providerJson.tool_calls.length > 0) {
+    return providerJson.tool_calls;
+  }
+
+  const outputEntries = Array.isArray(providerJson?.output) ? providerJson.output : [];
+  return outputEntries
+    .filter((entry) => typeof entry?.type === "string" && entry.type.endsWith("_call"))
+    .map((entry) => {
+      const toolCall = { type: entry.type };
+      if (entry.status) toolCall.status = entry.status;
+      if (entry.action) toolCall.action = entry.action;
+      return toolCall;
+    });
+}
+
+function extractServerSideToolUsage(providerJson) {
+  if (Array.isArray(providerJson?.server_side_tool_usage) && providerJson.server_side_tool_usage.length > 0) {
+    return providerJson.server_side_tool_usage;
+  }
+
+  const details = providerJson?.usage?.server_side_tool_usage_details;
+  if (!details || typeof details !== "object") {
+    return [];
+  }
+
+  return Object.entries(details)
+    .filter(([, calls]) => Number(calls) > 0)
+    .map(([key, calls]) => ({
+      type: key.replace(/_calls$/, ""),
+      calls: Number(calls),
+    }));
 }
 
 export function buildTools(options) {
@@ -401,6 +454,9 @@ function buildRequestBody(options) {
 
 export function normalizeSuccess({ query, options, providerJson }) {
   const validatedProviderJson = validateProviderJson(providerJson);
+  const citations = normalizeCitations(validatedProviderJson?.citations);
+  const normalizedCitations =
+    citations.length > 0 ? citations : extractAnnotationCitations(validatedProviderJson);
 
   return {
     ok: true,
@@ -409,7 +465,7 @@ export function normalizeSuccess({ query, options, providerJson }) {
     mode: options.mode,
     model: options.model,
     answer: options.linksOnly ? "" : extractAnswer(validatedProviderJson),
-    citations: normalizeCitations(validatedProviderJson?.citations),
+    citations: normalizedCitations,
     filters: {
       allow_domains: options.allowDomains,
       exclude_domains: options.excludeDomains,
@@ -422,12 +478,8 @@ export function normalizeSuccess({ query, options, providerJson }) {
       max_turns: options.maxTurns,
     },
     tool_usage: {
-      tool_calls: Array.isArray(validatedProviderJson?.tool_calls)
-        ? validatedProviderJson.tool_calls
-        : [],
-      server_side_tool_usage: Array.isArray(validatedProviderJson?.server_side_tool_usage)
-        ? validatedProviderJson.server_side_tool_usage
-        : [],
+      tool_calls: extractToolCalls(validatedProviderJson),
+      server_side_tool_usage: extractServerSideToolUsage(validatedProviderJson),
     },
     links_only: options.linksOnly,
   };
